@@ -329,8 +329,11 @@ jobs:
           set -euo pipefail
           # Pelo DIGEST: é exatamente o byte que este job empurrou, não uma tag que
           # outro run pode ter movido entretanto.
+          # Dono em minúsculas: o GHCR exige nome de repositório lowercase, e um fork
+          # com maiúscula no login (Riicksouzaa) reprovaria a imagem certa.
+          dono="$(printf %s "${{ github.repository_owner }}" | tr A-Z a-z)"
           bash scripts/verifica-build-id.sh \
-            "${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.name }}@${{ steps.build.outputs.digest }}"
+            "${{ env.REGISTRY }}/${dono}/${{ matrix.name }}@${{ steps.build.outputs.digest }}"
 
   juntar-manifestos:
     needs: [build-and-push]
