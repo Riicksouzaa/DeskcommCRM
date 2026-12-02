@@ -9,7 +9,7 @@
 import { z } from "zod";
 
 import { ehHexValido } from "@/lib/branding/rampa";
-import { normalizarTags } from "@/lib/contacts/tag-normalizada";
+import { normalizarTag, normalizarTags } from "@/lib/contacts/tag-normalizada";
 import { IDIOMAS } from "@/lib/i18n/idiomas";
 import { DIAS_MAXIMO_DO_RECORTE } from "@/lib/kanban/recorte-de-encerrados";
 import { DIAS_MAXIMO_PARA_REABRIR } from "@/lib/leads/janela-do-perdido";
@@ -21,6 +21,10 @@ import {
   TAMANHO_MAXIMO_DO_MODELO,
   TAMANHO_MAXIMO_DO_ROTULO,
 } from "@/lib/leads/atalhos-do-card";
+import {
+  MAX_CARACTERES_DA_CATEGORIA_DE_PERDA,
+  MAX_CATEGORIAS_DE_PERDA,
+} from "@/lib/schemas/leads";
 import { MOEDAS_SERVIDAS } from "@/lib/money";
 
 import { conversationTagSchema } from "./messaging";
@@ -312,11 +316,57 @@ export const customFieldSchema = z.object({
    * schema e a API conhecem, e o modo é uma propriedade dele.
    */
   multiple: z.boolean().optional(),
+  /**
+   * MOSTRAR NO RESUMO DA PASSAGEM (issue #4303).
+   *
+   * LIGADO, o valor que este campo tem no CARD entra no resumo que a pessoa lê
+   * ao assumir a conversa (`montarBriefingDaPassagem`, bloco "Dados coletados
+   * automaticamente"), com o RÓTULO do campo. É o dado que decide a próxima
+   * frase de quem atende — consumo em kWh, valor da conta — e que hoje só
+   * aparece se a pessoa abrir o card.
+   *
+   * DESLIGADO (o padrão) é o que toda definição já instalada é: a chave ausente
+   * não liga nada, e o resumo sai byte a byte como saía antes desta opção. Não
+   * há migration porque a definição é o jsonb `pipelines.settings.fields`; um
+   * funil antigo simplesmente não tem a chave.
+   *
+   * A leitura é `lib/leads/campos-do-resumo-da-passagem.ts`; quem lê só o CARD
+   * da conversa (negócio), nunca campos do contato nem de outra organização.
+   */
+  mostrar_no_resumo_da_passagem: z.boolean().optional(),
+  /**
+   * A IA PODE LER ESTE CAMPO? (issue #4669)
+   *
+   * LIGADO, o valor deste campo pode chegar ao modelo: o bloco do negócio do
+   * follow-up escrito por IA (`lib/agent-engine/agent/negocio-do-followup.ts`)
+   * e a leitura `crm_get_lead` DENTRO de um turno de agente
+   * (`lib/mcp/tools/leads.ts`) o devolvem. DESLIGADO, o valor fica no card e
+   * não vai para o modelo por nenhum destes dois caminhos — documento, dado de
+   * saúde, observação interna.
+   *
+   * A AUSÊNCIA é DESMARCADO, e isso é a decisão desta fatia, não um detalhe:
+   * um campo que ninguém marcou NÃO está autorizado a ir para o modelo.
+   * `null` numa caixa de consentimento não é `sim` — e é o que o dono do funil
+   * espera ao ver a caixa vazia. Consequência declarada: as definições que já
+   * existem (sem a chave) param de ir ao modelo até alguém marcá-las; é o
+   * mesmo sentido dos outros booleanos opcionais daqui (`multiple`,
+   * `allow_new`, `mostrar_no_resumo_da_passagem`), cuja ausência também é
+   * "desligado". O interruptor mora na mesma fatia, na tela do funil
+   * (`app/app/settings/tenant/pipelines/_client.tsx`), e desmarcá-lo APAGA a
+   * chave — é o que faz da ausência o desmarcado também no que a tela grava.
+   *
+   * Sem `.default(false)` de propósito, igual a `escopo`: o `handleSave`
+   * regrava `fields` inteiro, e gravar a chave em cima de toda definição
+   * existente mudaria a forma do funil no primeiro salvamento. Quem lê só o
+   * `true` explícito — `campoLiberadoParaIa` em `lib/leads/campos-do-funil.ts` —
+   * é a régua única dos dois caminhos.
+   */
+  ia_pode_ler: z.boolean().optional(),
 });
 export type CustomFieldDef = z.infer<typeof customFieldSchema>;
 
 /**
- * A COTA DE CAMPOS DO NEGÓCIO por funil (issue #3111).
+ * A COTA DE CAMPOS DO NEGÓCIO por funil (issues #3111 e #4780).
  *
  * O teto de 50 nasceu quando TODO campo do funil era do NEGÓCIO. Desde a #2791
  * os campos do CONTATO também são declarados no funil padrão (`escopo:
@@ -324,17 +374,24 @@ export type CustomFieldDef = z.infer<typeof customFieldSchema>;
  * campos do negócio + 20 do contato, chegava a 40 de 50 e travava antes de
  * cobrir o negócio.
  *
- * A cota continua 50, e passa a valer SÓ para o NEGÓCIO. O campo do contato não
- * aparece no card e o valor dele mora em `contacts.custom_fields`, não em
- * `crm_leads.custom_fields` — não é um campo do funil na conta que importa.
- * Não há cota própria do contato: nada no produto limita quantos campos uma
- * ficha de contato pode declarar.
+ * A cota vale SÓ para o NEGÓCIO. O campo do contato não aparece no card e o
+ * valor dele mora em `contacts.custom_fields`, não em `crm_leads.custom_fields`
+ * — não é um campo do funil na conta que importa. Não há cota própria do
+ * contato: nada no produto limita quantos campos uma ficha de contato pode
+ * declarar.
  *
- * A régua do NEGÓCIO NÃO afrouxou: a ausência de `escopo` lê como `negocio`
- * (mesma leitura de `lib/leads/campos-do-funil.ts`), então toda definição que já
- * existe continua contando e 51 campos do negócio seguem recusados.
+ * O NÚMERO subiu de 50 para 100 na #4780: uma agência de viagens precisava de
+ * +5 campos condicionais no funil e batia no teto. É a saída 1 da issue
+ * ("aumentar o limite, ex.: 100"), a única que esta entrega faz — contar
+ * condicionais à parte e agrupar por produto (saídas 2 e 3) são decisão de
+ * produto do mantenedor. A régua de CONTAGEM não mudou com isso.
+ *
+ * A régua do NEGÓCIO NÃO afrouxou além do número: a ausência de `escopo` lê
+ * como `negocio` (mesma leitura de `lib/leads/campos-do-funil.ts`), então toda
+ * definição que já existe continua contando e 101 campos do negócio seguem
+ * recusados.
  */
-export const MAX_CAMPOS_DO_NEGOCIO = 50;
+export const MAX_CAMPOS_DO_NEGOCIO = 100;
 
 /** A recusa do teto, legível: diz o número e o que não entra na conta. */
 export const MENSAGEM_DO_TETO_DE_CAMPOS_DO_NEGOCIO = `O funil aceita no máximo ${MAX_CAMPOS_DO_NEGOCIO} campos do negócio. Os campos do contato não entram nesta conta.`;
@@ -426,6 +483,34 @@ export const pipelineConfigPatchSchema = z.object({
       ]),
     )
     .max(50)
+    .optional(),
+  /**
+   * AS CATEGORIAS DE PERDA DESTE FUNIL (#4437).
+   *
+   * A lista de fábrica (`CATEGORIAS_DE_PERDA`) é o piso de quem nunca declarou
+   * nada — mas ela é do PRODUTO, não do negócio: uma clínica não perde por
+   * "Concorrência" e uma loja precisa de "Risco". Aqui o funil declara as suas,
+   * na ordem em que quer vê-las na tela.
+   *
+   * DOUTRINA DA CHAVE (a mesma de `ocultar_encerrados_dias`):
+   *   - AUSENTE = o funil nunca declarou → vale a lista de fábrica, MAIS as
+   *     categorias que os motivos já usam (é assim que o "Risco" gravado à mão
+   *     no "Possível fraude" continua existindo sem migração de dado);
+   *   - PRESENTE, inclusive `[]` = decisão da organização → vale exatamente o
+   *     que está aqui. `[]` é legítimo: esconder todas é uma escolha, e não
+   *     pode ressuscitar a lista de fábrica.
+   *
+   * Esconder uma categoria é TIRÁ-LA DAQUI, e só isso: o `categoria` gravado em
+   * `lost_reasons` não é tocado, então o motivo que já usava continua agrupado
+   * no relatório e continua mostrando a categoria dele no menu. O que muda é
+   * que ela deixa de ser oferecida para os OUTROS motivos.
+   *
+   * Renomear é trocar o texto na lista; a tela reescreve o `categoria` dos
+   * motivos que usavam o nome antigo, senão o vínculo viraria um rótulo órfão.
+   */
+  lost_reason_categories: z
+    .array(z.string().min(1).max(MAX_CARACTERES_DA_CATEGORIA_DE_PERDA))
+    .max(MAX_CATEGORIAS_DE_PERDA)
     .optional(),
   /**
    * O MOTIVO DE GANHO por funil (issue #1536) — espelho de `lost_reasons`.
@@ -785,6 +870,18 @@ export const crmSettingsSchema = z
      */
     avisar_transferencia_no_whatsapp: z.boolean().catch(true),
     /**
+     * `aviso_transferencia_com_nome`: o aviso de transferência também leva o
+     * PRIMEIRO nome do cliente, além do link.
+     *
+     * ⚠️ NASCE DESLIGADA, ao contrário da vizinha `avisar_transferencia_no_whatsapp`:
+     * a mensagem padrão é mínima por decisão de privacidade. Só o booleano `true` liga.
+     *
+     * Só o nome, nunca o "resumo" (doc 372 = A, que segue o doc 176): texto escrito
+     * pela IA chega à equipe com a cara da empresa, e na maioria das passagens o
+     * `last_handoff_reason` nem é resumo — é código interno (`requested_human`).
+     */
+    aviso_transferencia_com_nome: z.boolean().catch(false),
+    /**
      * `cliente_pela_venda` (#3644): quem JÁ COMPROU (tem negócio `won` e nenhum
      * aberto) volta pelo funil de clientes, e não pelo de captação.
      *
@@ -810,6 +907,32 @@ export const crmSettingsSchema = z
      * de um dígito a mais.
      */
     pos_venda_dias: z.number().int().min(0).max(365).catch(0),
+    /**
+     * `duplicados_por_nome` (#4138): a tela Contatos › Duplicados também sugere
+     * pares pelo NOME, na seção "Parecidos — confira".
+     *
+     * ⚠️ NASCE DESLIGADA em toda organização — e a régua é a mesma das vizinhas:
+     * só o booleano `true` liga. Desligada, a rota não chama
+     * `encontrarParecidosPorNome` nem lê as dispensas, e a seção nem aparece.
+     *
+     * O motivo de existir é o inverso do que a torna perigosa: em base de pessoa
+     * física o nome repete e a sugestão vira ruído; em base de empresas
+     * prospectadas é o único caminho medido para achar a mesma empresa com dois
+     * telefones (spec 31, B1). Quem sabe qual dos dois mundos é o seu é quem
+     * opera — não o produto. Nada aqui funde sozinho: a sugestão só abre a
+     * conferência, e juntar continua sendo um clique de gestor.
+     */
+    duplicados_por_nome: z.boolean().catch(false),
+    /**
+     * `tag_de_contato_novo` (doc 436, opção B; ideia do #5441): a etiqueta que
+     * a ficha recebe ao NASCER de uma conversa ou importação. Quem a aplica é o
+     * banco, no ramo de INSERT de `fn_upsert_wa_contact` (migration 9611), que
+     * lê esta chave com a mesma régua de `normalizarTag`.
+     *
+     * NASCE DESLIGADA: ausente, vazia ou que não é texto = nenhuma tag, o
+     * comportamento de antes. Ficha que já existe nunca é tocada.
+     */
+    tag_de_contato_novo: z.string().optional().catch(undefined),
   })
   .catch({
     cliente_pela_agenda: false,
@@ -818,8 +941,11 @@ export const crmSettingsSchema = z
     telefone_de_ficha_vazia: false,
     nome_informado_no_atendimento: false,
     avisar_transferencia_no_whatsapp: true,
+    aviso_transferencia_com_nome: false,
     cliente_pela_venda: false,
     pos_venda_dias: 0,
+    duplicados_por_nome: false,
+    tag_de_contato_novo: undefined,
   });
 
 /**
@@ -838,11 +964,36 @@ export const CONTEUDO_NA_TELA_BLOQUEADA_PADRAO: ConteudoNaTelaBloqueada = "nome"
 
 export const conteudoNaTelaBloqueadaWriteSchema = z.enum(CONTEUDOS_NA_TELA_BLOQUEADA);
 
+/**
+ * `organizations.settings.notificacoes.cor_por_canal` — o aviso de mensagem
+ * nova sai na cor da rede ou no neutro de sempre (#4094).
+ *
+ * Mora no MESMO nó `notificacoes` que a opção da tela bloqueada: é uma escolha
+ * da empresa sobre os avisos, não uma preferência de aparelho, e uma tabela
+ * nova para um booleano seria mais superfície (RLS, migration, backup) do que
+ * a decisão pede. `true` é o padrão: quem já usa o produto recebe a cor sem
+ * mexer em nada, e quem não gosta desliga num interruptor.
+ */
+export const COR_POR_CANAL_PADRAO = true;
+
 export const notificacoesSettingsSchema = z
   .object({
     conteudo_na_tela_bloqueada: conteudoNaTelaBloqueadaWriteSchema.catch(CONTEUDO_NA_TELA_BLOQUEADA_PADRAO),
+    cor_por_canal: z.boolean().catch(COR_POR_CANAL_PADRAO),
   })
-  .catch({ conteudo_na_tela_bloqueada: CONTEUDO_NA_TELA_BLOQUEADA_PADRAO });
+  .catch({
+    conteudo_na_tela_bloqueada: CONTEUDO_NA_TELA_BLOQUEADA_PADRAO,
+    cor_por_canal: COR_POR_CANAL_PADRAO,
+  });
+
+/** A cor por canal está ligada nesta organização? Nunca lança. */
+export function corPorCanalLigada(settings: unknown): boolean {
+  const notificacoes =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>).notificacoes
+      : undefined;
+  return notificacoesSettingsSchema.parse(notificacoes ?? {}).cor_por_canal;
+}
 
 /** O que aparece com a tela bloqueada nesta organização. Nunca lança. */
 export function conteudoNaTelaBloqueada(settings: unknown): ConteudoNaTelaBloqueada {
@@ -889,6 +1040,20 @@ export function tagsDaEquipeDaOrg(settings: unknown): string[] {
       ? (settings as Record<string, unknown>).crm
       : undefined;
   return normalizarTags(crmSettingsSchema.parse(crm ?? {}).team_contact_tags);
+}
+
+/**
+ * A tag que a ficha nova recebe nesta organização (doc 436), já normalizada, ou
+ * `null` quando a opção está desligada. Nunca lança: ausente, vazia ou lixo no
+ * jsonb é `null`, a mesma leitura que o banco faz em `fn_upsert_wa_contact`.
+ */
+export function tagDeContatoNovoDaOrg(settings: unknown): string | null {
+  const crm =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>).crm
+      : undefined;
+  const tag = normalizarTag(crmSettingsSchema.parse(crm ?? {}).tag_de_contato_novo ?? "");
+  return tag === "" ? null : tag;
 }
 
 /**
@@ -947,6 +1112,27 @@ export function regrasDeCliente(settings: unknown): RegrasDeCliente {
 /** A regra "cliente pela venda" está ligada nesta organização? Nunca lança. */
 export function clientePelaVendaLigado(settings: unknown): boolean {
   return regrasDeCliente(settings).pelaVenda;
+}
+
+/**
+ * A SUGESTÃO DE DUPLICADO PELO NOME está ligada nesta organização? **Desligada
+ * por padrão**, e nunca lança (#4138).
+ *
+ * A régua é a mesma das outras chaves de `settings.crm`: só o booleano `true`
+ * liga. Ausente — toda organização que já existia antes desta chave —, `false`,
+ * a string `"true"` ou qualquer lixo é DESLIGADO, e a tela de Duplicados volta a
+ * mostrar só os motivos fortes (telefone, e-mail, CPF, telefone em conflito).
+ *
+ * Lido pela rota da varredura (`app/api/v1/contacts/duplicates/route.ts`), que é
+ * quem decide se chama `encontrarParecidosPorNome` e se lê as dispensas: a tela
+ * não filtra nada por conta própria.
+ */
+export function duplicadosPorNomeLigado(settings: unknown): boolean {
+  const crm =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>).crm
+      : undefined;
+  return crmSettingsSchema.parse(crm ?? {}).duplicados_por_nome === true;
 }
 
 /**
@@ -1026,6 +1212,15 @@ export function avisoDeTransferenciaLigado(settings: unknown): boolean {
       ? (settings as Record<string, unknown>).crm
       : undefined;
   return crmSettingsSchema.parse(crm ?? {}).avisar_transferencia_no_whatsapp;
+}
+
+/** Ausente DESLIGA; só o booleano `true` põe o primeiro nome no aviso de transferência. */
+export function avisoDeTransferenciaComNomeLigado(settings: unknown): boolean {
+  const crm =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>).crm
+      : undefined;
+  return crmSettingsSchema.parse(crm ?? {}).aviso_transferencia_com_nome === true;
 }
 
 /**
@@ -1122,6 +1317,33 @@ export function ouvidoriaDeclarada(settings: unknown): OuvidoriaDaOrganizacao {
 /** Atalho booleano para quem só precisa saber se o módulo aceita registro. */
 export function ouvidoriaLigada(settings: unknown): boolean {
   return ouvidoriaDeclarada(settings).ativa === true;
+}
+
+/**
+ * A RECORRÊNCIA DO NEGÓCIO GANHO (#3602, doc 312 = A) —
+ * `settings.financeiro.recorrencia_no_ganho`.
+ *
+ * Ligada, ganhar um negócio com `recurring_value_cents` cria o molde mensal no
+ * financeiro (`lib/financeiro/recorrencia-do-negocio.ts`). Desligada de
+ * fábrica: cobrança automática não liga sozinha em quem atualiza. Só o `true`
+ * EXPLÍCITO liga (a régua de `ouvidoriaLigada`); ausente, `"true"` ou lixo é
+ * desligado. Nunca lança: roda no fecho do negócio.
+ *
+ * ponytail: ainda sem porta de escrita — o interruptor na tela chega na fatia
+ * seguinte ao #4264 (issue #3602), que pôs todas as portas de ganho e de perda
+ * na mesma regra.
+ */
+export function recorrenciaNoGanhoLigada(settings: unknown): boolean {
+  const raiz =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>)
+      : undefined;
+  const financeiro = raiz?.financeiro;
+  return (
+    !!financeiro &&
+    typeof financeiro === "object" &&
+    (financeiro as Record<string, unknown>).recorrencia_no_ganho === true
+  );
 }
 
 /**

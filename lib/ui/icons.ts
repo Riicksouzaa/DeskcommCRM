@@ -34,11 +34,16 @@ export {
   Clock,
   // marca da instalação (o revendedor troca nome e cor do produto)
   Palette,
+  // aparência da organização (template visual, Configurações › Aparência)
+  PaintBrush,
   // anúncios (Análise → Meta Ads). Megaphone e não outro ChartX: os dois
   // vizinhos do grupo já são gráficos (ChartBar em Desempenho, ChartLineUp em
   // Evolução da IA), e um terceiro gráfico deixaria as três linhas do menu
   // indistinguíveis de relance. Mesma família Phosphor, mesmo peso.
   Megaphone,
+  // Vendas (Análise › Vendas): o cifrão separa a tela de dinheiro das telas
+  // de gráfico vizinhas (Desempenho usa ChartBar).
+  CurrencyDollar,
   // health dashboard
   WifiHigh,
   Brain,
@@ -105,6 +110,7 @@ export {
   InstagramLogo,
   MessengerLogo,
   TelegramLogo,
+  TiktokLogo,
   Phone,
   PhoneIncoming,
   PhoneOutgoing,

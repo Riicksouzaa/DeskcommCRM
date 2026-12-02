@@ -28,6 +28,7 @@ import { z } from 'zod';
 import type pg from 'pg';
 
 import { expectativaDeAtendimento } from '@/lib/escalacao/disponibilidade';
+import { camposDoCardDoContatoNoBanco } from '@/lib/leads/campos-do-resumo-da-passagem';
 import { EVENTO_AVISO_HANDOFF, MARCA_EPISODIO_HANDOFF, MARCA_SOLICITACAO_HANDOFF } from '@/lib/escalacao/aviso-de-handoff';
 import {
   CHAVE_DO_HANDOFF_TECNICO,
@@ -48,10 +49,12 @@ import {
   type OrigemDaPassagem,
 } from '@/lib/escalacao/passagem';
 import { traduzir } from '@/lib/i18n/dicionario';
+import { donoHumanoVetaIA, lerModoIaComDono } from '@/lib/ai/elegibilidade/ia-com-dono';
 import { normalizarIdioma, type Idioma } from '@/lib/i18n/idiomas';
 import { sqlContatoInterno } from '@/lib/contacts/tags-internas';
 import { CONVERSATION_TERMINAL_STATUSES } from '@/lib/schemas';
 import { ehOptOutProvavel } from '@/lib/opt-out/deteccao';
+import { semACitacao } from './citacao-da-bolha';
 import { emitAgentActivityForContact } from '@/lib/leads/agent-activity';
 
 import type { DesfechoDoAviso } from './aviso-de-escalacao';
@@ -213,6 +216,20 @@ export function ehMenuDeOpcoesNumeradas(mensagem: string): boolean {
 }
 
 /**
+ * Menu que PEDE a escolha: instrução explícita ("digite o número") E duas opções
+ * numeradas. É o sinal de menu que o follow-up usa (doc 422): as duas metades
+ * sozinhas são frase de cliente — "1. preço / 2. prazo" numera dúvidas, e "me
+ * manda o menu de opções" cita a instrução sem montar opção nenhuma.
+ */
+export function ehMenuQuePedeEscolha(mensagem: string): boolean {
+  if (mensagem.trim() === '') return false;
+  const normalizada = normalize(mensagem);
+  if (!INSTRUCOES_DE_MENU.some((re) => re.test(normalizada))) return false;
+  const opcoes = normalizada.match(OPCAO_NUMERADA);
+  return opcoes !== null && new Set(opcoes.map((o) => o.replace(/\D/gu, ''))).size >= 2;
+}
+
+/**
  * O pedido casado é UMA OPÇÃO do menu? (marca 1, a que a guarda usa)
  *
  * Ser menu não basta: uma pessoa que numera as próprias dúvidas ("1. o preço /
@@ -268,7 +285,7 @@ export function chegouNaJanelaDaSaudacaoAutomatica(
   let avaliada: MensagemDoHistorico | null = null;
   for (let i = historico.length - 1; i >= 0; i -= 1) {
     const m = historico[i];
-    if (m !== undefined && m.direction === 'inbound' && m.body.trim() === corpo) {
+    if (m !== undefined && m.direction === 'inbound' && semACitacao(m.body).trim() === corpo) {
       avaliada = m;
       break;
     }
@@ -407,6 +424,123 @@ export async function isLeadInHandoff(
   return rows[0]?.handoff === true;
 }
 
+/**
+ * A IA ainda pode ENTREGAR esta mensagem, agora?
+ *
+ * A pergunta é a do instante do envio, não a do começo do turno. O turno decide
+ * falar pelo gate completo (`isLeadInHandoff` + elegibilidade, que inclui o veto
+ * do dono humano), mas entre essa decisão e a entrega há o modelo, as tools e o
+ * ritmo de digitação — segundos a minutos. Uma pessoa que assume nesse meio-tempo
+ * não pode receber uma bolha da IA por cima da sua primeira frase.
+ *
+ * Por isso a reconferência lê as DUAS travas da conversa:
+ *   1. `isLeadInHandoff` — contato travado, sempre-humano, silêncio em vigor;
+ *   2. o dono humano (`assignee_kind = 'user'`), que é veto absoluto do gate
+ *      (`donoHumanoVetaIA`, `lib/ai/elegibilidade/ia-com-dono.ts`) e que o item 1
+ *      NÃO enxerga: o rodízio atribui sem gravar silêncio, e "Assumir" pode
+ *      chegar por um caminho que ainda não gravou o `'infinity'`.
+ * O modo "IA com o dono" (#3967) continua liberando o item 2 pela MESMA função do
+ * gate (`donoHumanoVetaIA` + `lerModoIaComDono`), lida sobre a linha da conversa:
+ * uma segunda escrita da regra, em SQL, divergiria dela na primeira mudança.
+ *
+ * `organization_id` entra nas duas leituras: o pool é de serviço e não passa
+ * pela RLS. Falha de leitura propaga — o envio não acontece com o estado
+ * desconhecido (a fila re-tenta o job pela MESMA chave de idempotência).
+ */
+export async function iaVetadaNoEnvio(
+  db: pg.Pool,
+  tenantId: string,
+  leadId: string,
+  conversationId: string,
+  opcoes: { jobDoTurno?: string } = {},
+): Promise<boolean> {
+  if (!(await travasDaConversaVetam(db, tenantId, leadId, conversationId))) return false;
+  // #5259: o turno que TRANSFERIU não está diante de "uma pessoa assumiu" — as
+  // duas travas acima foram gravadas por ele mesmo (`fn_conversation_assign`
+  // grava dono humano E silêncio sem prazo na mesma transação).
+  if (opcoes.jobDoTurno === undefined) return true;
+  return !(await soOProprioTurnoAtribuiu(db, tenantId, leadId, conversationId, opcoes.jobDoTurno));
+}
+
+async function travasDaConversaVetam(
+  db: pg.Pool,
+  tenantId: string,
+  leadId: string,
+  conversationId: string,
+): Promise<boolean> {
+  if (await isLeadInHandoff(db, tenantId, leadId, { conversationId })) return true;
+  const { rows } = await db.query<{ assignee_kind: string | null; metadata: unknown }>(
+    `select v.assignee_kind, v.metadata
+       from conversations v
+      where v.organization_id = $1 and v.id = $2`,
+    [tenantId, conversationId],
+  );
+  const conversa = rows[0];
+  if (!conversa) return false;
+  return donoHumanoVetaIA({
+    assigneeKind: conversa.assignee_kind,
+    iaComDono: lerModoIaComDono(conversa.metadata),
+  });
+}
+
+/**
+ * O veto em vigor é SÓ o que a atribuição deste turno gravou? (#5259)
+ *
+ * O agente transfere com `crm_assign_conversation` e avisa o cliente em seguida.
+ * `fn_conversation_assign` grava o dono humano e `bot_silenced_until = 'infinity'`
+ * juntos, e o evento de atribuição leva `source_job_id` — campo que só o runtime
+ * escreve (#3926, migration 9103). Sem esta leitura, o aviso de transferência
+ * era recusado como `pessoa_assumiu_a_conversa` e o cliente ficava sem resposta.
+ *
+ * Libera somente quando TUDO vale:
+ *   - a ÚLTIMA atribuição da conversa veio deste job, e o dono atual é o que ela
+ *     gravou (outro ator, ou o dono trocado depois, gera evento mais novo → veta);
+ *   - nenhuma fala humana (Inbox ou aparelho) na conversa desde que o job nasceu;
+ *   - nenhuma trava do CONTATO (`force_human`, sempre-humano, contato interno) —
+ *     essas não são gravadas pela atribuição.
+ * Vale só para o resto DESTE turno: o próximo turno passa pelo gate do começo,
+ * que vê o dono humano e não fala.
+ */
+async function soOProprioTurnoAtribuiu(
+  db: pg.Pool,
+  tenantId: string,
+  leadId: string,
+  conversationId: string,
+  jobDoTurno: string,
+): Promise<boolean> {
+  const { rows } = await db.query<{ do_proprio_turno: boolean }>(
+    `select (
+       not c.force_human
+       and not c.ai_opt_out
+       and not ${sqlContatoInterno('c')}
+       and v.assignee_kind = 'user'
+       and e.source_job_id = $4
+       and e.to_user_id = v.assigned_to_user_id
+       and not exists (
+         select 1 from messages m
+          where m.organization_id = $1 and m.conversation_id = v.id
+            and m.direction = 'outbound'
+            and m.sent_via in ('user', 'crm', 'external_device')
+            and m.type not in ('reaction', 'system')
+            and m.created_at >= j.created_at
+       )
+     ) as do_proprio_turno
+       from conversations v
+       join contacts c on c.organization_id = v.organization_id and c.id = v.contact_id
+       join job_queue j on j.organization_id = v.organization_id and j.id = $4
+       cross join lateral (
+         select e.source_job_id, e.to_user_id
+           from conversation_assignment_events e
+          where e.organization_id = $1 and e.conversation_id = v.id
+          order by e.created_at desc
+          limit 1
+       ) e
+      where v.organization_id = $1 and c.id = $2 and v.id = $3`,
+    [tenantId, leadId, conversationId, jobDoTurno],
+  );
+  return rows[0]?.do_proprio_turno === true;
+}
+
 export interface HandoffIds {
   tenantId: string;
   leadId: string;
@@ -529,7 +663,10 @@ export async function performHumanHandoff(
                                  then metadata->>$7::text else gen_random_uuid()::text end),
             active_ai_agent_id = null,
             active_intent = null,
-            active_agent_set_at = null
+            active_agent_set_at = null,
+            -- #4318: a passagem explícita pendente também cai — se o bot voltar,
+            -- o roteador decide de novo em vez de reassumir por inércia.
+            active_agent_transfer_at = null
       where organization_id = $1 and id = $2
       returning metadata->>$7::text as aviso_episodio`,
     [ids.tenantId, ids.conversationId, SILENCE_INFINITY, opts.reason, CHAVE_DO_HANDOFF_TECNICO, marcaDaDerivacao, MARCA_EPISODIO_HANDOFF],
@@ -586,6 +723,7 @@ export async function performHumanHandoff(
       checkpoint: null,
       camposColetados: opts.camposColetados,
       motivo: { codigo: 'verificacao_manual' },
+      idioma: await idiomaDaOrganizacao(db, ids.tenantId, opts.log),
     });
     const gravou = await registrarPassagem(db, {
       organizationId: ids.tenantId,
@@ -900,6 +1038,13 @@ export async function applyRequestHumanHandoff(
   // O código classifica a passagem, sem escolher destino nem alterar a
   // autoridade da ferramenta: a DECISÃO de passar a conversa é a mesma.
   const motivoCodigo = declarado.motivo_codigo ?? 'low_confidence';
+  // #4303 — OS CAMPOS DO CARD NO RESUMO. Aqui há TURNO, então o card é o do
+  // atendimento: o negócio ABERTO mais recente do contato (`ids.leadId` é
+  // `contacts.id` — ver `HandoffIds`), UM card só, nunca a soma de dois. O
+  // contato com dois cards abertos é caso real, e somar valores de duas vendas
+  // inventaria um total que ninguém digitou. Leitura que falha devolve `{}` —
+  // o resumo sai como o de hoje, nunca uma passagem a menos.
+  const camposDoCard = await camposDoCardDoContatoNoBanco(db, ids.tenantId, ids.leadId);
   const briefing = montarBriefingDaPassagem({
     checkpoint: opts.contextoDoTurno?.checkpoint ?? null,
     declaradoPeloModelo: {
@@ -912,7 +1057,9 @@ export async function applyRequestHumanHandoff(
     ...(opts.contextoDoTurno?.declaracaoDoTurno !== undefined
       ? { declaracaoDoTurno: opts.contextoDoTurno.declaracaoDoTurno }
       : {}),
+    ...(Object.keys(camposDoCard).length > 0 ? { camposColetados: camposDoCard } : {}),
     motivo: { codigo: motivoCodigo, texto: porQue },
+    idioma: await idiomaDaOrganizacao(db, ids.tenantId, opts.log),
   });
 
   // #2210: o handoff só carrega a marca quando a causa é a falta de texto —
@@ -990,6 +1137,7 @@ export function buildHandoffSummary(
      */
     declaracao?: DeclaracaoDoTurno | null;
   } | null,
+  idioma: Idioma = 'pt-BR',
 ): string {
-  return montarBriefingDaPassagem({ checkpoint: previous }).body;
+  return montarBriefingDaPassagem({ checkpoint: previous, idioma }).body;
 }

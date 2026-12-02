@@ -58,6 +58,7 @@ const configBase = {
   legal_basis_ref: "legítimo interesse",
   ofertas: ["site" as const],
   exit_offer: "first_message" as const,
+  fonte_da_abordagem: "estrategia" as const,
   funnel_entry: "on_send" as const,
 };
 

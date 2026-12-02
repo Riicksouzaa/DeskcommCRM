@@ -15,9 +15,11 @@ import { observeServiceOrigin } from "@/lib/atendimento/origem";
 import { ApiError } from "@/lib/api/types";
 import type { Actor, HandlerCtx } from "@/lib/api/handlers/types";
 import { audit } from "@/lib/audit";
+import { metadataDoModulo } from "@/lib/audit/ator-modulo";
 import { traduzir } from "@/lib/i18n/dicionario";
 import type { Idioma } from "@/lib/i18n/idiomas";
 import { roleAtLeast } from "@/lib/auth/types";
+import { ehRecusaSemInteresse } from "@/lib/lgpd/sem-interesse";
 import { canonicalPhoneBR, phoneLookupVariants } from "@/lib/channels/phone-variants";
 import { encontrarContatoPorTelefone } from "@/lib/channels/contato-por-telefone";
 import {
@@ -29,7 +31,11 @@ import {
 } from "@/lib/contacts/conflito-unico";
 import { camposCpfParaGravar, hashCpf } from "@/lib/contacts/cpf";
 import type { Contact } from "@/lib/types/contacts";
-import { abrirConversaDoContatoNovo } from "@/lib/contacts/conversa-ao-criar";
+import {
+  abrirConversaDoContatoNovo,
+  type DesfechoDaConversa,
+  type PortaDaCriacao,
+} from "@/lib/contacts/conversa-ao-criar";
 import { emitLeadActivity } from "@/lib/leads/activity-emitter";
 import { listaLegivel } from "@/lib/leads/activity-vocabulary";
 import { registraFalhaDeAtividade } from "@/lib/leads/activity-write-failure";
@@ -42,8 +48,12 @@ import type {
 } from "@/lib/schemas";
 import { contactListQuerySchema } from "@/lib/schemas";
 import { arrayDeUmValorParaOr } from "@/lib/inbox/marcador-da-conversa";
-import { buscaValeConsulta } from "@/lib/inbox/termo-de-busca";
-import { padraoRegexDeBusca } from "@/lib/contacts/busca-regex";
+import {
+  buscaValeConsulta,
+  normalizarTermoDeBusca,
+  termoSeguroParaOr,
+  termoSemAcento,
+} from "@/lib/inbox/termo-de-busca";
 import {
   camposQueMudaram,
   defsDoPadraoDaOrg,
@@ -109,6 +119,7 @@ function decodeCursor(raw: string): CursorPayload | null {
     if (typeof parsed.id !== "string") return null;
     // Cursores legados (só created_at) ou do formato anterior (last_activity_at).
     const sort = parsed.sort ?? parsed.last_activity_at ?? parsed.created_at ?? null;
+    if (sort !== null && typeof sort !== "string") return null;
     return { sort, id: parsed.id };
   } catch {
     return null;
@@ -117,19 +128,26 @@ function decodeCursor(raw: string): CursorPayload | null {
 
 function actorAuditPayload(actor: Actor): {
   actorUserId: string | null;
+  /** O token de integração por trás da ação, quando houver (`api_tokens.id`). */
+  actorApiTokenId: string | null;
   metadataActor: Record<string, unknown>;
 } {
   if (actor.type === "user") {
-    return { actorUserId: actor.id, metadataActor: { actor_type: "user" } };
+    return { actorUserId: actor.id, actorApiTokenId: null, metadataActor: { actor_type: "user" } };
   }
   return {
     actorUserId: null,
+    // Token de servidor sem escopo de agente (`api_token`): o `id` do ator É o
+    // id da linha do token. No agente de IA, o token vem em `api_token_id`.
+    actorApiTokenId:
+      actor.type === "api_token" ? actor.id : actor.type === "ai_agent" ? (actor.api_token_id ?? null) : null,
     metadataActor: {
       actor_type: actor.type,
       actor_id: actor.id,
       ...(actor.type === "ai_agent" && actor.api_token_id
         ? { actor_api_token_id: actor.api_token_id }
         : {}),
+      ...metadataDoModulo(actor),
     },
   };
 }
@@ -216,71 +234,58 @@ export async function listContactsHandler(
     .limit(q.limit + 1);
 
   if (q.search && termoDeTexto !== undefined) {
-    // ─── O padrão sai em regex, não em LIKE (#1835, F2) ─────────────────────
-    // A composição continua a MESMA da busca de conversas
-    // (`conversations/_handler.ts:297`, `termoSeguroParaOr(normalizarTermoDeBusca(...))`)
-    // e continua sendo a régua única de `lib/inbox/termo-de-busca.ts` — o que
-    // muda é o DESTINO do padrão:
+    // ─── A MESMA RÉGUA DA BUSCA DO INBOX (#3918, fatia 2) ──────────────────
     //
-    //   normalizarTermoDeBusca → como a PESSOA digitou: espaço duplo, vírgula e
-    //                            ponto e vírgula colapsam num curinga só, então
-    //                            "Paulo  Lima" e "Paulo Jr" acham o "Paulo Lima Jr"
-    //                            e "Silva, Maria" não exige mais adjacência
-    //   padraoRegexDeBusca     → o curinga vira `.*`, o `%`/`_` digitado continua
-    //                            literal, e a LETRA com grafias vira classe
-    //                            (`jo[aáàâãä]o`) — é ela que faz "Joao" achar
-    //                            "João" e "João" achar "Joao"
+    // Aqui havia `name.imatch.*…*`, `display_name.imatch.*…*` e
+    // `address_book_name.imatch.*…*`. O `ILIKE` (e o regex que o imitava) dobra
+    // a CAIXA, não o ACENTO — `lower('Á') = 'á'`, que não é `'a'` —, então
+    // "Joao" não achava "João" e quem digita rápido, sem acento, concluía que o
+    // cliente não existia. Desde o #3924 o banco tem a coluna GERADA
+    // `contacts.busca_sem_acento` — `lower(public.f_unaccent(display_name,
+    // name, address_book_name))`, com índice `pg_trgm` (migration 9098) — e o
+    // inbox já busca nela. A partir daqui as TRÊS portas da busca de contato
+    // (a tela de Contatos, o seletor e a ferramenta do agente) usam a MESMA
+    // coluna, e `lib/contacts/busca-regex.ts` (a régua própria da #1835) foi
+    // aposentada: duas réguas de acento divergem no primeiro ajuste.
     //
-    // Por que regex e não `ilike` (a parte medida da F2): `ILIKE` dobra a CAIXA,
-    // não o ACENTO — `lower("Á") = "á"`, que não é `"a"` —, e o banco não tem
-    // `unaccent` nenhum (`git grep unaccent origin/main -- supabase/` = 0) para
-    // chamar do lado de lá. Sem coluna materializada (migração + backfill + gatilho,
-    // a F2 que ficou de fora do #1892), a comparação de acento é NOSSA dos dois
-    // lados: o termo normalizado aqui, a coluna virando classe no padrão. O
-    // operador `imatch` (`~*`) resolve a caixa. Medido contra o PostgREST real
-    // (docker postgrest/postgrest:latest + postgres:17) antes de escrever esta
-    // linha: um só `or=` com as quatro colunas em `imatch` + as variantes de
-    // telefone em `ilike` devolve as seis linhas certas.
+    // Composição, nesta ordem — cada passo tem um dono:
+    //   normalizarTermoDeBusca → como a PESSOA digitou (espaço duplo, vírgula
+    //                            e ponto e vírgula viram UM curinga)
+    //   termoSeguroParaOr      → a GRAMÁTICA do `or=` do PostgREST (`,` `(` `)`
+    //                            viram curinga; `%`/`_` digitados, literais)
+    //   termoSemAcento         → o lado do TERMO da coluna: NFD sem marca,
+    //                            minúsculo, com a mesma tabela de letras que o
+    //                            `unaccent` do banco cobre (ß→ss, ø→o…)
     //
-    // Os PARÊNTESES saem ANTES da régua: são delimitador do DSL do `.or()` do
-    // PostgREST (um "(" sem fechar derrubaria o filtro inteiro com HTTP 400 — no
-    // regex o Postgres devolve `2201B parentheses () not balanced`) e a régua não
-    // os conhece — tirá-los depois deixaria `Paulo* Jr` com espaço solto, que não
-    // casa nada. A VÍRGULA também não passa: `normalizarTermoDeBusca` usa ela
-    // como separador, e uma vírgula que sobrasse splitaria o `.or()` em duas
-    // condições (medido: `PGRST100 failed to parse logic tree`). Um nome com
-    // vírgula continua sem injetar condição nenhuma.
-    const s = padraoRegexDeBusca(termoDeTexto);
+    // `like` e não `ilike`: a coluna já é minúscula, e o índice GIN de trigrama
+    // serve os dois operadores. O `%`/`_` escapado pelo `termoSeguroParaOr` é
+    // literal no LIKE do Postgres — o `%` digitado não vira "casa tudo".
+    //
+    // Os PARÊNTESES saem ANTES da régua, como antes: são delimitador do DSL do
+    // `.or()` (um `(` sem fechar derrubaria o filtro inteiro com HTTP 400) e a
+    // régua não os conhece — tirá-los depois deixaria espaço solto, que não
+    // casa nada.
+    const s = termoSemAcento(termoSeguroParaOr(normalizarTermoDeBusca(termoDeTexto)));
+
+    // A coluna do NOME muda com `soContato`: `busca_sem_acento` carrega também
+    // o nome da agenda do celular (#2439), e ele é SÓ DA EQUIPE. Na busca do
+    // agente durante a conversa (`crm_search_contacts`), casar nele faria a
+    // ferramenta responder ao modelo se o rótulo interno contém o termo — o
+    // rótulo chegaria ao cliente aos pedaços. `busca_sem_acento_sem_agenda`
+    // (migration 9325) é `display_name` + `name` e nada mais, e é a coluna que
+    // aquela busca usa; ela não tem índice porque o `id` do turno já a reduz a
+    // UMA linha.
+    const colunaDoNome = soContato ? "busca_sem_acento_sem_agenda" : "busca_sem_acento";
+
     const digits = q.search.replace(/\D/g, "");
     const orParts = [
-      `name.imatch.${s}`,
-      // ⚠️ `display_name` ESTAVA DE FORA, e é a coluna que a tela MOSTRA.
-      //
-      // Contato que entra pelo WhatsApp nasce só com `display_name` (o pushName);
-      // `name` fica nulo até alguém editar à mão, e a busca ignorava exatamente
-      // o nome que o usuário vê e digita. Medido nesta instalação: 15 de 33
-      // contatos têm `display_name` e nenhum `name`.
-      //
-      // Quem decide o nome exibido é `nomeDoContato`/`rotuloDoContato`
-      // (lib/contacts/rotulo-do-contato.ts) — a ordem em vigor se lê ali, não
-      // aqui. Esta linha já afirmou que a UI prefere `display_name`, e a issue
-      // #906 inverteu a precedência sem que a frase acompanhasse. O que
-      // justifica a coluna no OR não é a ordem: é que ela é a ÚNICA preenchida
-      // em metade da base, então buscar sem ela devolve zero para quem existe.
-      //
-      // Achado por um turno de agente REAL (IA 360 · wave 2): pedido para marcar
-      // um retorno para "Cliente Retorno E2E", o modelo chamou esta busca, levou
-      // zero resultados para um contato que EXISTE, e desistiu — a demanda
-      // morreria por uma coluna faltando no OR.
-      `display_name.imatch.${s}`,
-      // O nome da agenda do celular (#2439) é o que a tela mostra quando não há
-      // nome escolhido no CRM — mesma razão do `display_name` acima. Mas ele é SÓ
-      // DA EQUIPE: com `soContato` (a busca do agente durante a conversa), casar
-      // nele faria a ferramenta responder ao modelo se o rótulo interno contém o
-      // termo digitado — o rótulo chegaria ao cliente aos pedaços.
-      ...(soContato ? [] : [`address_book_name.imatch.${s}`]),
-      `email.imatch.${s}`,
-      `phone_number.imatch.${s}`,
+      `${colunaDoNome}.like.*${s}*`,
+      // Email e telefone NÃO têm acento: seguem no `ilike` com o termo
+      // saneado, e não na coluna gerada — ela guarda só os NOMES. Continuam no
+      // OR porque a pessoa busca o cadastro pelo que tem à mão: o e-mail que o
+      // cliente mandou ou o número do identificador de chamadas.
+      `email.ilike.*${s}*`,
+      `phone_number.ilike.*${s}*`,
     ];
     if (digits.length >= 8) {
       // 10/11 dígitos sem DDI: no Brasil é DDD+local. Sem o 55, `3284793302`
@@ -290,7 +295,7 @@ export async function listContactsHandler(
           ? `55${digits}`
           : digits;
       // Os critérios de TELEFONE do principal, reaproveitados para o extra abaixo.
-      const criteriosDeTelefone = [`phone_number.imatch.${s}`];
+      const criteriosDeTelefone = [`phone_number.ilike.*${s}*`];
       for (const v of phoneLookupVariants(base)) {
         const d = v.replace(/\D/g, "");
         if (d && d !== digits) {
@@ -365,8 +370,13 @@ export async function listContactsHandler(
       );
     }
     const op = asc ? "gt" : "lt";
-    if (c.sort) {
-      query = query.or(`${sortCol}.${op}.${c.sort},and(${sortCol}.eq.${c.sort},id.${op}.${c.id})`);
+    if (c.sort !== null) {
+      // O NULL vem depois dos valores nos dois sentidos. O valor pode ser
+      // vazio ou conter pontuação da gramática do PostgREST.
+      const valor = `"${c.sort.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+      query = query.or(
+        `${sortCol}.${op}.${valor},and(${sortCol}.eq.${valor},id.${op}.${c.id}),${sortCol}.is.null`,
+      );
     } else {
       // Página na região de sort NULL (nulls last): pagina só por id.
       query = query.is(sortCol, null);
@@ -501,28 +511,20 @@ export async function getContactHandler(
     if (!roleAtLeast(role, "manager")) {
       cpfDecryptDenied = true;
     } else {
+      // (9423) O propósito vai como PARÂMETRO: o PostgREST abre a transação dele,
+      // e o GUC `app.decrypt_purpose` não tem como ser fixado na mesma transação
+      // desta chamada. A trilha da LEITURA é a linha `contact.cpf_decrypted`, e é
+      // ela que passa a carregar o motivo — antes o motivo ia para uma linha
+      // `contact.updated`, que anunciava uma atualização de ficha que não houve.
       const { data: dec, error: decErr } = await supabase.rpc("decrypt_cpf", {
         p_contact_id: input.contactId,
+        p_purpose: input.decryptPurpose,
       });
       if (decErr) {
         console.warn("[contacts.get] decrypt_cpf RPC unavailable", decErr.message);
       } else if (typeof dec === "string") {
         cpfDecrypted = dec;
       }
-      const a = actorAuditPayload(ctx.actor);
-      await audit({
-        action: "contact.updated",
-        actorUserId: a.actorUserId,
-        organizationId: contact.organization_id,
-        resourceType: "contact",
-        resourceId: contact.id,
-        requestId: ctx.requestId,
-        metadata: {
-          ...a.metadataActor,
-          decrypt_purpose: input.decryptPurpose,
-          success: !!cpfDecrypted,
-        },
-      });
     }
   }
 
@@ -644,6 +646,22 @@ async function erroDeConflitoUnico(
 export interface CreateContactResult {
   contact: Contact;
   action: "created";
+  /**
+   * O que aconteceu com a conversa da ficha manual (#5335): aberta, ou não — e
+   * por quê (`sem_whatsapp` quando o canal respondeu que o número não existe).
+   * A rota devolve isto a quem cadastrou; o `contact` continua sendo o mesmo.
+   */
+  conversa: DesfechoDaConversa;
+}
+
+export interface CreateContactOptions {
+  /**
+   * Quem está criando, para a regra de "criar contato abre conversa"
+   * (`lib/contacts/conversa-ao-criar.ts`). Padrão `manual`: a rota e o cartão
+   * do negócio. A prospecção declara `prospeccao`, porque abre a conversa no
+   * canal da campanha por conta própria.
+   */
+  porta?: Extract<PortaDaCriacao, "manual" | "prospeccao">;
 }
 
 export async function createContactHandler(
@@ -651,6 +669,7 @@ export async function createContactHandler(
   ctx: HandlerCtx,
   input: ContactCreate,
   linkedLeadId?: string,
+  opcoes: CreateContactOptions = {},
 ): Promise<CreateContactResult> {
   // ── O PADRÃO (#2730) — a MESMA régua do formulário, aqui no SERVIDOR ──────
   //
@@ -758,7 +777,7 @@ export async function createContactHandler(
   // gravava e a conversa nunca abria. A organização já veio de fonte confiável
   // (sessão ou token) em `ctx`, e a escolha da sessão e a RPC filtram por ela.
   const conversa = await abrirConversaDoContatoNovo(createAdminClient(), {
-    porta: "manual",
+    porta: opcoes.porta ?? "manual",
     organizationId: ctx.organization_id,
     contactId: contact.id,
     phoneNumber: contact.phone_number,
@@ -843,7 +862,7 @@ export async function createContactHandler(
       metadata: { ...a.metadataActor, from: { contact_id: null }, to: { contact_id: contact.id } },
     });
   }
-  return { contact, action: "created" };
+  return { contact, action: "created", conversa };
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +995,27 @@ export async function patchContactHandler(
       string,
       unknown
     >;
+    // A recusa "sem interesse" (decisão D3) só se desfaz pela porta dela: o DELETE de
+    // `/api/v1/contacts/[id]/sem-interesse`, que exige administrador e audita
+    // `recusa_desfeita`. Sem esta trava, o PATCH (papel `agent`) trocava `marketing` por
+    // cima e devolvia o contato à prospecção e às Campanhas sem rastro. Reenviar a
+    // MESMA recusa (o editor que manda o objeto que leu) passa.
+    if (
+      "marketing" in input.consent &&
+      ehRecusaSemInteresse(anterior) &&
+      JSON.stringify(input.consent.marketing) !== JSON.stringify(anterior.marketing)
+    ) {
+      throw new ApiError(
+        409,
+        "state_conflict",
+        { campo: "consent.marketing" },
+        ctx.requestId,
+        traduzir(
+          "Este contato disse que não tem interesse. Só um administrador desfaz essa recusa, na aba LGPD da ficha do contato.",
+          ctx.idioma ?? "pt-BR",
+        ),
+      );
+    }
     patch.consent = { ...anterior, ...input.consent };
   }
   if (input.cpf !== undefined) {
@@ -1152,6 +1192,8 @@ export async function patchContactHandler(
   await audit({
     action: "contact.updated",
     actorUserId: a.actorUserId,
+    // Só quando há token: a sessão segue com o objeto de sempre.
+    ...(a.actorApiTokenId ? { actorApiTokenId: a.actorApiTokenId } : {}),
     organizationId: contact.organization_id,
     resourceType: "contact",
     resourceId: contact.id,
@@ -1205,9 +1247,36 @@ function throwOnDbError(
  * Tabela nova com RESTRICT para `contacts` entra aqui como uma linha, e o
  * teste que acompanha este handler (`tests/unit/contato-delete.test.ts`)
  * exercita a contagem com filtro de organização.
+ *
+ * `barraSe` é o recorte do que a exclusão NÃO resolve sozinha, num filtro `or`
+ * do PostgREST. Ele tem de dizer o MESMO que `fn_apagar_contato_com_historico`
+ * faz por dentro: a função desvincula o compromisso CANCELADO que não é reserva
+ * de serviço (migration 9405, achado A9 de `curso/ACHADOS.md`), então só barra o
+ * que não está cancelado ou o que é reserva de serviço. Contar a mais faz a tela
+ * pedir um gesto impossível ("cancele" o que já está cancelado); contar a menos
+ * faz a pré-checagem dizer "pode excluir" e a FK recusar depois.
  */
-const VINCULOS_RESTRICT_NAO_APAGADOS: ReadonlyArray<{ tabela: string; rotulo: string }> = [
-  { tabela: "calendar_appointments", rotulo: "compromisso(s) na agenda" },
+const VINCULOS_RESTRICT_NAO_APAGADOS: ReadonlyArray<{
+  tabela: string;
+  rotulo: string;
+  barraSe?: string;
+}> = [
+  {
+    tabela: "calendar_appointments",
+    rotulo: "compromisso(s) na agenda",
+    barraSe: "status.neq.cancelled,service_occurrence_id.not.is.null",
+  },
+  // A6: o card ABERTO não é fechado pela exclusão (fechar como perdido lançaria
+  // a perda na métrica do dono e dispararia `lead.lost` — automações, push e
+  // webhooks — para um contato que some em seguida). Quem exclui fecha ou move
+  // cada negócio com o motivo real, e só então a ficha sai. Card ganho ou perdido
+  // é histórico de venda e não barra. `crm_leads.contact_id` é `on delete set
+  // null`: sem esta barra, o card aberto ficaria solto no Kanban.
+  {
+    tabela: "crm_leads",
+    rotulo: "negócio(s) aberto(s) no funil",
+    barraSe: "status.eq.open",
+  },
 ];
 
 /**
@@ -1256,11 +1325,12 @@ async function contarVinculosRestrict(
   // (texto em pt-BR) segue igual ao da auditoria.
   const por_tabela: Record<string, number> = {};
   for (const vinculo of VINCULOS_RESTRICT_NAO_APAGADOS) {
-    const { count, error } = await supabase
+    const consulta = supabase
       .from(vinculo.tabela)
       .select("id", { count: "exact", head: true })
       .eq("contact_id", contactId)
       .eq("organization_id", ctx.organization_id);
+    const { count, error } = await (vinculo.barraSe ? consulta.or(vinculo.barraSe) : consulta);
     if (error) {
       // Falha da CONTAGEM não autoriza seguir apagando: seguir aqui é cair no
       // defeito que esta pré-checagem existe para impedir (histórico
